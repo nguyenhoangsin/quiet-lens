@@ -24,6 +24,10 @@ struct QuietLensApp: App {
                     .keyboardShortcut(",")
             }
         }
+        Window("Request Context", id: "context-history") {
+            ContextHistoryView().environmentObject(model)
+        }
+        .defaultSize(width: 760, height: 620)
         MenuBarExtra {
             LensMenu(model: model)
         } label: {

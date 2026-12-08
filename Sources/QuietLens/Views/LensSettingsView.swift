@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LensSettingsView: View {
     @EnvironmentObject private var model: QuietLensViewModel
+    @Environment(\.openWindow) private var openWindow
     @State private var draft = LensSettings()
     @State private var prompt = ""
     @State private var key = ""
@@ -56,6 +57,19 @@ struct LensSettingsView: View {
                     }
                 }
                 section("Capture", detail: "Local change detection") {
+                    Picker("Refresh", selection: $draft.mode) {
+                        ForEach(CaptureMode.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(draft.mode == .auto
+                         ? "Automatically watch for changes and refresh the answer."
+                         : "Refresh when you choose Ask now or use the popup button.")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    if draft.mode == .manual {
+                        Toggle("Show popup after Manual refresh", isOn: $draft.automaticallyShowPopupAfterManualRefresh)
+                        Text("When off, use Show answer to open the popup after a refresh.")
+                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
                     HStack {
                         Text(model.settings.region?.description ?? "No region selected").font(.system(size: 12)).foregroundStyle(.secondary)
                         Spacer()
@@ -77,16 +91,36 @@ struct LensSettingsView: View {
                     Text("Lower thresholds detect smaller edits. Higher values ignore minor changes.")
                         .font(.system(size: 10)).foregroundStyle(.tertiary)
                 }
+                section("Request context", detail: "Current app session only") {
+                    Toggle("Include recent results as context", isOn: $draft.requestContextEnabled)
+                    Text("When enabled, recent prompts and answers are attached to a new request only when relevant. History is cleared when QuietLens quits.")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    if draft.requestContextEnabled {
+                        HStack {
+                            Text("Recent results to keep").font(.system(size: 11))
+                            Spacer()
+                            TextField("3", value: $draft.requestContextRecordLimit, format: .number)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 72)
+                                .help("Keep at least 3 records. Increase this value to retain more history.")
+                            Text("records").font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                        Button("Open context history…") { openWindow(id: "context-history") }
+                            .disabled(!model.settings.requestContextEnabled)
+                    }
+                }
                 HStack {
                     if let notice {
                         Text(notice).font(.system(size: 11)).foregroundStyle(noticeIsError ? .orange : .secondary)
                     }
                     Spacer()
                     Button("Save settings") {
-                        // Region and mode may have changed while the draft was open.
+                        // The region may have changed while the draft was open.
                         draft.region = model.settings.region
-                        draft.mode = model.settings.mode
-                        perform("Settings saved") { try model.update(settings: draft, prompt: prompt) }
+                        perform("Settings saved") {
+                            try model.update(settings: draft, prompt: prompt)
+                            draft = model.settings
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

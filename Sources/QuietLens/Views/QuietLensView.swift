@@ -29,6 +29,8 @@ struct QuietLensView: View {
                 Text("QuietLens").font(.system(size: 18, weight: .semibold))
                 Text("A little clarity, without the interruption.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("v\(AppBuildInfo.version) · build \(AppBuildInfo.buildID)")
+                    .font(.system(size: 9, design: .monospaced)).foregroundStyle(.tertiary)
             }
             Spacer()
             Picker("Section", selection: $model.section) {
@@ -114,8 +116,7 @@ struct QuietLensView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    Text(model.answer).font(.system(size: 16)).lineSpacing(6)
-                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    MarkdownTextView(markdown: model.answer, fontSize: 16)
                         .padding(.bottom, 12)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

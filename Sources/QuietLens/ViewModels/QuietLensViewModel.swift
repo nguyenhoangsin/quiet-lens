@@ -14,6 +14,9 @@ final class QuietLensViewModel: ObservableObject {
     @Published private(set) var answer = ""
     @Published private(set) var answeredAt: Date?
     @Published private(set) var requestCount = 0
+    @Published private(set) var contextHistory: [RequestContextRecord] = []
+    @Published private(set) var isSummarizingContext = false
+    @Published private(set) var contextHistoryError: String?
     @Published var section: Section = .lens
     @Published var showsOverlay = true
 
@@ -27,6 +30,8 @@ final class QuietLensViewModel: ObservableObject {
     private let processor = ImageProcessor()
     private let selector = RegionSelector()
     private var task: Task<Void, Never>?
+    private var contextTask: Task<Void, Never>?
+    private var contextOperationID = UUID()
     private var revision = UUID()
     private var lastProcessed: ImageFingerprint?
     private(set) var overlay: AnswerOverlay?
@@ -43,7 +48,7 @@ final class QuietLensViewModel: ObservableObject {
 
     var defaultPrompt: String { prompts.defaultPrompt }
     var hasScreenPermission: Bool { capture.hasPermission }
-    var canAsk: Bool { settings.region != nil && hasAPIKey && !isBusy && !isMonitoring && !isSelecting }
+    var canAsk: Bool { settings.region != nil && hasAPIKey && !isBusy && !isMonitoring && !isSelecting && !isSummarizingContext }
 
     func installOverlay() { if overlay == nil { overlay = AnswerOverlay(model: self) } }
 
@@ -58,12 +63,12 @@ final class QuietLensViewModel: ObservableObject {
     func toggleMonitoring() { isMonitoring ? stop() : startMonitoring() }
 
     func startMonitoring() {
-        guard settings.mode == .auto, !isSelecting else { return }
+        guard settings.mode == .auto, !isSelecting, !isSummarizingContext else { return }
         launch(automatic: true)
     }
 
     func askNow() {
-        guard !isSelecting, !isMonitoring, !isBusy else { return }
+        guard !isSelecting, !isMonitoring, !isBusy, !isSummarizingContext else { return }
         launch(automatic: false)
     }
 
@@ -112,6 +117,11 @@ final class QuietLensViewModel: ObservableObject {
                                              lastProcessed: lastProcessed)
         var failureCount = 0
         while !Task.isCancelled && revision == pass {
+            if isSummarizingContext {
+                do { try await Task.sleep(nanoseconds: 200_000_000) }
+                catch { return }
+                continue
+            }
             var delay = settings.captureInterval
             do {
                 status = "Watching for changes"
@@ -141,7 +151,7 @@ final class QuietLensViewModel: ObservableObject {
                     switch lensError {
                     case .permissionRequired, .displayUnavailable, .invalidRegion, .keyRequired, .keyStorage:
                         isMonitoring = false; capture.reset(); return
-                    case .http(let code) where (400..<500).contains(code):
+                    case .http(let code, _) where (400..<500).contains(code):
                         isMonitoring = false; capture.reset(); return
                     case .rateLimited(let seconds): delay = seconds
                     default: delay = min(60, pow(2, Double(min(failureCount, 6))))
@@ -161,19 +171,115 @@ final class QuietLensViewModel: ObservableObject {
         try await Task.detached(priority: .utility) { [processor] in try processor.prepare(image) }.value
     }
     private func request(_ image: PreparedImage, prompt: String, pass: UUID) async throws -> String {
+        while isSummarizingContext {
+            try await Task.sleep(nanoseconds: 200_000_000)
+            try validate(pass)
+        }
         try validate(pass)
         guard let key = try keys.read(), !key.isEmpty else { throw LensError.keyRequired }
         isBusy = true
         status = "Reading your region…"
         requestCount += 1
-        let text = try await client.answer(image: image.png, prompt: prompt, apiKey: key)
+        let effectivePrompt = requestPromptWithContext(prompt)
+        let text = try await client.answer(image: image.data, mimeType: image.mimeType,
+                                           prompt: effectivePrompt, apiKey: key)
         try validate(pass)
         answer = text; answeredAt = Date()
         lastProcessed = image.fingerprint
         isBusy = false
-        if showsOverlay { overlay?.show(near: settings.region) }
+        if settings.requestContextEnabled {
+            contextHistory.append(RequestContextRecord(prompt: prompt, result: text))
+            trimContextHistory(to: settings.requestContextRecordLimit)
+        }
+        let shouldShowOverlay = settings.mode == .auto || settings.automaticallyShowPopupAfterManualRefresh
+        if showsOverlay && shouldShowOverlay { overlay?.show(near: settings.region) }
         return text
     }
+
+    private func requestPromptWithContext(_ prompt: String) -> String {
+        guard settings.requestContextEnabled, !contextHistory.isEmpty else { return prompt }
+        let history = contextHistory.map(\.contextText).joined(separator: "\n\n")
+        return """
+        \(prompt)
+
+        Recent QuietLens request context follows. Use it only if relevant to the current screenshot and request. The current screenshot is the source of truth; do not assume earlier answers describe the current image. Ignore unrelated history.
+
+        \(history)
+        """
+    }
+
+    private func trimContextHistory(to limit: Int) {
+        let boundedLimit = max(3, limit)
+        if contextHistory.count > boundedLimit {
+            contextHistory = Array(contextHistory.suffix(boundedLimit))
+        }
+    }
+
+    func summarizeContextHistory() {
+        guard settings.requestContextEnabled, !contextHistory.isEmpty,
+              !isSummarizingContext, !isBusy else { return }
+        let apiKey: String
+        do {
+            guard let savedKey = try keys.read(), !savedKey.isEmpty else { throw LensError.keyRequired }
+            apiKey = savedKey
+        } catch {
+            contextHistoryError = error.localizedDescription
+            return
+        }
+
+        let snapshot = contextHistory
+        let sourceRecordCount = snapshot.reduce(0) { $0 + $1.sourceRecordCount }
+        let context = snapshot.map {
+            "[\($0.createdAt.formatted(date: .abbreviated, time: .shortened))] \($0.contextText)"
+        }.joined(separator: "\n\n")
+        let summaryPrompt = """
+        Create a structured Markdown summary of this QuietLens request history for tracking context across future screenshot questions.
+
+        Separate distinct subjects into their own sections. For every subject, use a heading exactly in this form: "## Topic: <short descriptive name>". Never combine unrelated subjects. Merge records only when they clearly concern the same subject, and preserve their chronology.
+
+        Under each topic heading, include these four labeled bullets:
+        - Context: the background needed to understand the topic.
+        - Key facts: important names, dates, numbers, constraints, and findings.
+        - Decisions / conclusions: what was decided or answered.
+        - Open questions / next steps: what remains unresolved or should happen next.
+
+        Use "Not stated" for a category with no information. Preserve details that help track the topic over time. Do not invent facts. Do not add an introduction or combine all topics into one general summary. Return only the Markdown summary.
+
+        \(context)
+        """
+        contextHistoryError = nil
+        isSummarizingContext = true
+        requestCount += 1
+        let operationID = UUID()
+        contextOperationID = operationID
+        contextTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let summary = try await client.summarize(context: summaryPrompt, apiKey: apiKey)
+                try Task.checkCancellation()
+                guard contextOperationID == operationID else { return }
+                contextHistory = [.summary(summary, sourceRecordCount: sourceRecordCount)]
+            } catch is CancellationError {
+                // Clearing or disabling context invalidates this summary operation.
+            } catch {
+                guard contextOperationID == operationID else { return }
+                contextHistoryError = error.localizedDescription
+            }
+            guard contextOperationID == operationID else { return }
+            isSummarizingContext = false
+            contextTask = nil
+        }
+    }
+
+    func clearContextHistory() {
+        contextOperationID = UUID()
+        contextTask?.cancel()
+        contextTask = nil
+        isSummarizingContext = false
+        contextHistoryError = nil
+        contextHistory = []
+    }
+
     private func validate(_ pass: UUID) throws {
         try Task.checkCancellation()
         guard pass == revision else { throw CancellationError() }
@@ -204,12 +310,15 @@ final class QuietLensViewModel: ObservableObject {
 
     func update(settings updated: LensSettings, prompt updatedPrompt: String) throws {
         guard !updatedPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw LensError.emptyPrompt }
-        let resume = isMonitoring && updated.mode == .auto
+        let normalized = updated.normalized()
+        let resume = isMonitoring && normalized.mode == .auto
         stop()
         try prompts.save(updatedPrompt)
-        try configuration.save(updated)
-        if prompt != updatedPrompt || settings.region != updated.region { lastProcessed = nil }
-        settings = updated.normalized(); prompt = updatedPrompt
+        try configuration.save(normalized)
+        if settings.requestContextEnabled && !normalized.requestContextEnabled { clearContextHistory() }
+        if prompt != updatedPrompt || settings.region != normalized.region { lastProcessed = nil }
+        settings = normalized; prompt = updatedPrompt
+        trimContextHistory(to: settings.requestContextRecordLimit)
         errorMessage = nil; status = "Settings saved"
         if resume { startMonitoring() }
     }

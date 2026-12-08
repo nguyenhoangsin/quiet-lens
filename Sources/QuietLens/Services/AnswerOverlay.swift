@@ -12,6 +12,7 @@ final class AnswerOverlay {
     init(model: QuietLensViewModel) {
         panel = PassivePanel(contentRect: CGRect(origin: .zero, size: OverlayPlacement.preferredSize),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.minSize = CGSize(width: 240, height: 180)
         panel.level = .floating
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -68,6 +69,21 @@ private struct OverlayView: View {
                 OverlayDragHandle()
                     .frame(maxWidth: .infinity).frame(height: 24)
                     .help("Drag this header to move the overlay")
+                if model.settings.mode == .manual {
+                    if let error = model.errorMessage {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(.yellow)
+                            .help(error)
+                            .accessibilityLabel("Refresh failed: \(error)")
+                    }
+                    Button(action: model.askNow) {
+                        Image(systemName: "arrow.clockwise")
+                            .symbolEffect(.rotate, options: .repeating, isActive: model.isBusy)
+                    }
+                    .disabled(!model.canAsk)
+                    .help(model.isBusy ? "Refreshing answer…" : "Refresh answer")
+                    .accessibilityLabel(model.isBusy ? "Refreshing answer" : "Refresh answer")
+                }
                 Button(action: model.copyAnswer) { Image(systemName: "doc.on.doc") }
                     .help("Copy answer")
                 Button(action: close) { Image(systemName: "xmark") }.help("Hide overlay")
@@ -75,8 +91,7 @@ private struct OverlayView: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             ScrollView {
-                Text(model.answer).font(.system(size: 14)).lineSpacing(4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                MarkdownTextView(markdown: model.answer, fontSize: 14)
             }
             if let date = model.answeredAt {
                 Text(date, style: .time).font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
@@ -86,6 +101,116 @@ private struct OverlayView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
         .overlay { RoundedRectangle(cornerRadius: 18).stroke(.quaternary, lineWidth: 1) }
+        .overlay {
+            OverlayResizeHandles()
+        }
+    }
+}
+
+/// Invisible edge and corner hit areas resize the borderless panel without changing its default frame.
+private struct OverlayResizeHandles: View {
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .topLeading) {
+                OverlayResizeHandle(direction: .top).frame(width: max(0, geometry.size.width - 32), height: 8)
+                    .offset(x: 16)
+                OverlayResizeHandle(direction: .bottom).frame(width: max(0, geometry.size.width - 32), height: 8)
+                    .offset(x: 16, y: max(0, geometry.size.height - 8))
+                OverlayResizeHandle(direction: .left).frame(width: 8, height: max(0, geometry.size.height - 32))
+                    .offset(y: 16)
+                OverlayResizeHandle(direction: .right).frame(width: 8, height: max(0, geometry.size.height - 32))
+                    .offset(x: max(0, geometry.size.width - 8), y: 16)
+                OverlayResizeHandle(direction: .topLeft).frame(width: 16, height: 16)
+                OverlayResizeHandle(direction: .topRight).frame(width: 16, height: 16)
+                    .offset(x: max(0, geometry.size.width - 16))
+                OverlayResizeHandle(direction: .bottomLeft).frame(width: 16, height: 16)
+                    .offset(y: max(0, geometry.size.height - 16))
+                OverlayResizeHandle(direction: .bottomRight).frame(width: 16, height: 16)
+                    .offset(x: max(0, geometry.size.width - 16), y: max(0, geometry.size.height - 16))
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+        }
+        .allowsHitTesting(true)
+    }
+}
+
+private struct OverlayResizeHandle: NSViewRepresentable {
+    let direction: ResizeDirection
+
+    func makeNSView(context: Context) -> PanelResizeView { PanelResizeView(direction: direction) }
+    func updateNSView(_ nsView: PanelResizeView, context: Context) {}
+}
+
+private enum ResizeDirection: Equatable {
+    case top, bottom, left, right, topLeft, topRight, bottomLeft, bottomRight
+
+    var resizesLeft: Bool { self == .left || self == .topLeft || self == .bottomLeft }
+    var resizesRight: Bool { self == .right || self == .topRight || self == .bottomRight }
+    var resizesTop: Bool { self == .top || self == .topLeft || self == .topRight }
+    var resizesBottom: Bool { self == .bottom || self == .bottomLeft || self == .bottomRight }
+    var accessibilityName: String {
+        switch self {
+        case .top: "top edge"
+        case .bottom: "bottom edge"
+        case .left: "left edge"
+        case .right: "right edge"
+        case .topLeft: "top left corner"
+        case .topRight: "top right corner"
+        case .bottomLeft: "bottom left corner"
+        case .bottomRight: "bottom right corner"
+        }
+    }
+}
+
+@MainActor
+private final class PanelResizeView: NSView {
+    private let direction: ResizeDirection
+    private var startPoint: CGPoint = .zero
+    private var startFrame: CGRect = .zero
+
+    init(direction: ResizeDirection) {
+        self.direction = direction
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Resize overlay from the \(direction.accessibilityName)")
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(point) ? self : nil }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() {
+        let cursor: NSCursor = (direction == .left || direction == .right) ? .resizeLeftRight
+            : (direction == .top || direction == .bottom) ? .resizeUpDown : .crosshair
+        addCursorRect(bounds, cursor: cursor)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        startFrame = window.frame
+        startPoint = window.convertPoint(toScreen: event.locationInWindow)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window else { return }
+        let point = window.convertPoint(toScreen: event.locationInWindow)
+        let delta = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
+        var frame = startFrame
+        if direction.resizesLeft { frame.origin.x += delta.x; frame.size.width -= delta.x }
+        if direction.resizesRight { frame.size.width += delta.x }
+        if direction.resizesBottom { frame.origin.y += delta.y; frame.size.height -= delta.y }
+        if direction.resizesTop { frame.size.height += delta.y }
+
+        let minimum = CGSize(width: 240, height: 180)
+        let visible = window.screen?.visibleFrame ?? startFrame
+        let maximum = CGSize(width: max(minimum.width, visible.width), height: max(minimum.height, visible.height))
+        let width = min(maximum.width, max(minimum.width, frame.width))
+        let height = min(maximum.height, max(minimum.height, frame.height))
+        if direction.resizesLeft { frame.origin.x = startFrame.maxX - width }
+        frame.size.width = width
+        if direction.resizesBottom { frame.origin.y = startFrame.maxY - height }
+        frame.size.height = height
+        window.setFrame(frame, display: true)
     }
 }
 
